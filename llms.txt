@@ -1,0 +1,8 @@
+# Sonos YT Music
+
+> AI agent skill and Python CLI that searches YouTube via `yt-dlp` and plays audio directly on your Sonos speakers over local UPnP/SOAP commands.
+
+## Docs
+
+- [README](https://github.com/0xCosmosly/sonos-ytmusic/blob/main/README.md): overview, install, usage, and FAQ
+- [SKILL.md](https://github.com/0xCosmosly/sonos-ytmusic/blob/main/SKILL.md): AI agent instructions and onboarding checklist
