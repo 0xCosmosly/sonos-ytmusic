@@ -7,7 +7,7 @@ AI agent skill and Python CLI that searches YouTube via `yt-dlp` and plays audio
 - **On-demand YouTube playback:** Searches YouTube by song or artist and streams the highest-quality `m4a` audio to Sonos.
 - **Direct local SOAP control:** Talks straight to port `1400` on your speaker without cloud subscriptions, OAuth, or Sonos developer keys.
 - **Playback commands:** Play, pause, stop, skip, and set volume with plain-English terminal commands.
-- **Auto-discovery or static IP:** Finds your speaker on Wi-Fi via multicast or uses `SONOS_IP`.
+- **Auto-discovery or static IP:** Finds your speakers by room name over SSDP, or uses `SONOS_IP`. Add `on <room>` to a command, or set `SONOS_SPEAKER` for a default room.
 - **100% local:** Streams from a temporary local HTTP server (`SONOS_SERVE_PORT`, default `8765`) inside your home network.
 
 ## Who it's for
@@ -72,7 +72,7 @@ Set `export SONOS_IP="<speaker-ip>"` so the script connects straight to your spe
 - **What this is:** Single-file Python 3 CLI and agent skill ([SKILL.md](SKILL.md)) for YouTube-to-Sonos local streaming.
 - **Install:** `git clone https://github.com/0xCosmosly/sonos-ytmusic.git` and install `yt-dlp`.
 - **Entry point:** `sonos-ytmusic.py` (reads natural-language argument; see [SKILL.md](SKILL.md) for agent triggers).
-- **Supported commands in `sonos-ytmusic.py`:** `play <song> [by <artist>] [on <speaker>]`, `pause`, `stop`, `next`, `skip`, `volume <0-100>`.
+- **Supported commands in `sonos-ytmusic.py`:** `play <song> [by <artist>] [on <speaker>]`, `pause`, `stop`, `next`, `skip`, `volume <0-100>` (each also takes `on <room>`).
 - **Don't change:** Keep the SOAP `AVTransport:1` / `RenderingControl:1` payloads on port `1400` and keep temporary audio inside `tempfile.gettempdir()/sonos-ytmusic`.
 
 ## License

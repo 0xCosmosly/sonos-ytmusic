@@ -13,10 +13,14 @@ import signal
 import socket
 import tempfile
 import threading
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+from urllib.parse import urlparse
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 
-DEFAULT_SPEAKER = os.environ.get("SONOS_SPEAKER", "Sonos Living Room")
+DEFAULT_SPEAKER = os.environ.get("SONOS_SPEAKER", "")
 SONOS_IP = os.environ.get("SONOS_IP", "")
 SERVE_PORT = int(os.environ.get("SONOS_SERVE_PORT", "8765"))
 CACHE_DIR = Path(tempfile.gettempdir()) / "sonos-ytmusic"
@@ -33,23 +37,214 @@ def get_local_ip():
         return "127.0.0.1"
 
 
-def get_sonos_ip():
-    """Get Sonos IP from env or discover via multicast."""
-    if SONOS_IP:
-        return SONOS_IP
+def parse_zone_group_state(xml_text):
+    """Parse UPnP ZoneGroupTopology GetZoneGroupState SOAP XML into speaker dicts."""
+    speakers = []
+    seen_ips = set()
     try:
-        result = subprocess.run(
-            ["ping", "-c", "1", "-t", "2", "239.255.255.250"],
-            capture_output=True, text=True, timeout=5,
-        )
-        local_ip = get_local_ip()
-        for line in result.stdout.split("\n"):
-            m = re.search(r'from\s+([\d.]+)', line)
-            if m and m.group(1) != local_ip:
-                return m.group(1)
+        outer_root = ET.fromstring(xml_text)
+        state_el = outer_root.find(".//ZoneGroupState")
+        if state_el is None or not state_el.text:
+            return speakers
+
+        inner_root = ET.fromstring(state_el.text)
+        for group in inner_root.findall(".//ZoneGroup"):
+            coordinator_uuid = group.attrib.get("Coordinator", "")
+            members = group.findall("ZoneGroupMember")
+            coordinator_ip = None
+            group_members = []
+
+            for member in members:
+                location = member.attrib.get("Location", "")
+                parsed = urlparse(location)
+                ip = parsed.hostname
+                if not ip:
+                    continue
+                uuid = member.attrib.get("UUID", "")
+                if uuid and uuid == coordinator_uuid:
+                    coordinator_ip = ip
+                if member.attrib.get("Invisible") == "1":
+                    continue
+                zone_name = member.attrib.get("ZoneName", "").strip()
+                group_members.append({
+                    "ip": ip,
+                    "name": zone_name or f"Sonos ({ip})",
+                    "is_coordinator": bool(uuid and uuid == coordinator_uuid),
+                })
+
+            for m in group_members:
+                if m["ip"] in seen_ips:
+                    continue
+                seen_ips.add(m["ip"])
+                if coordinator_ip:
+                    m["coordinator_ip"] = coordinator_ip
+                speakers.append(m)
+    except Exception:
+        pass
+    return speakers
+
+
+def get_zone_group_speakers(ip, timeout=2.0):
+    """Query a Sonos speaker's ZoneGroupTopology service for all zone names."""
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"'
+        ' s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+        '<s:Body>'
+        '<u:GetZoneGroupState xmlns:u="urn:schemas-upnp-org:service:ZoneGroupTopology:1">'
+        '</u:GetZoneGroupState>'
+        '</s:Body>'
+        '</s:Envelope>'
+    )
+    req = urllib.request.Request(
+        f"http://{ip}:1400/ZoneGroupTopology/Control",
+        data=body.encode("utf-8"),
+        headers={
+            "Content-Type": 'text/xml; charset="utf-8"',
+            "SOAPAction": '"urn:schemas-upnp-org:service:ZoneGroupTopology:1#GetZoneGroupState"',
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return parse_zone_group_state(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+
+
+def discover_sonos_speakers(timeout=2.0):
+    """Discover all Sonos speakers on the local network via SSDP and ZoneGroupTopology."""
+    speakers = []
+    msg = (
+        'M-SEARCH * HTTP/1.1\r\n'
+        'HOST: 239.255.255.250:1900\r\n'
+        'MAN: "ssdp:discover"\r\n'
+        'MX: 1\r\n'
+        'ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n'
+    )
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.settimeout(timeout)
+    seen_ips = []
+    seen_ip_set = set()
+
+    try:
+        sock.sendto(msg.encode(), ("239.255.255.250", 1900))
+        start = time.time()
+        while time.time() - start < timeout:
+            try:
+                data, addr = sock.recvfrom(2048)
+                ip = addr[0]
+                if ip in seen_ip_set:
+                    continue
+                seen_ip_set.add(ip)
+                seen_ips.append(ip)
+            except socket.timeout:
+                break
+    except Exception:
+        pass
+    finally:
+        sock.close()
+
+    if not seen_ips:
+        return speakers
+
+    # Try ZoneGroupTopology first for accurate zone names and coordinator info
+    known_ips = set()
+    for ip in seen_ips:
+        zone_speakers = get_zone_group_speakers(ip, timeout=timeout)
+        if zone_speakers:
+            speakers.extend(zone_speakers)
+            known_ips.update(s["ip"] for s in zone_speakers)
+            break
+
+    # Fall back to device_description.xml for any SSDP-discovered speaker not in ZoneGroupState
+    for ip in seen_ips:
+        if ip in known_ips:
+            continue
+        room_name = get_speaker_room_name(ip)
+        speakers.append({
+            "ip": ip,
+            "name": room_name or f"Sonos ({ip})"
+        })
+
+    return speakers
+
+
+def get_speaker_room_name(ip):
+    """Fetch speaker room name from UPnP XML description."""
+    try:
+        url = f"http://{ip}:1400/xml/device_description.xml"
+        with urllib.request.urlopen(url, timeout=2) as resp:
+            root = ET.fromstring(resp.read())
+            room = root.find(".//{urn:schemas-upnp-org:device-1-0}roomName")
+            if room is not None and room.text:
+                return room.text.strip()
     except Exception:
         pass
     return None
+
+
+def match_speaker_by_name(speakers, name):
+    """Match a speaker by exact case-insensitive name, then substring."""
+    needle = name.strip().lower()
+    if not needle:
+        return None
+    for s in speakers:
+        if s["name"].strip().lower() == needle:
+            return s
+    for s in speakers:
+        if needle in s["name"].lower():
+            return s
+    return None
+
+
+def format_speaker_list(speakers):
+    return ", ".join(f"{s['name']} ({s['ip']})" for s in speakers)
+
+
+def resolve_speaker_ip(target_name=None, volume=False):
+    """Return (ip, room name). A named room is never swapped for another one.
+
+    An "on <room>" name wins over SONOS_IP, which wins over SONOS_SPEAKER.
+    Transport commands go to the group coordinator, volume to the room itself.
+    """
+    requested = (target_name or "").strip()
+    if not requested:
+        if SONOS_IP:
+            return SONOS_IP, f"Sonos ({SONOS_IP})"
+        requested = DEFAULT_SPEAKER.strip()
+
+    speakers = discover_sonos_speakers()
+    if not speakers and SONOS_IP:
+        speakers = get_zone_group_speakers(SONOS_IP)
+    if not speakers:
+        return None, None
+
+    if requested:
+        speaker = match_speaker_by_name(speakers, requested)
+        if not speaker:
+            raise LookupError(
+                f"No Sonos speaker matching '{requested}'. "
+                f"Found speakers: {format_speaker_list(speakers)}"
+            )
+    else:
+        rooms = [x for x in speakers if "sub" not in x["name"].lower()]
+        speaker = (rooms or speakers)[0]
+
+    ip = speaker["ip"] if volume else speaker.get("coordinator_ip") or speaker["ip"]
+    return ip, speaker["name"]
+
+
+def require_speaker(target_name=None, volume=False):
+    try:
+        ip, name = resolve_speaker_ip(target_name, volume)
+    except LookupError as e:
+        print(e)
+        sys.exit(1)
+    if not ip:
+        print("Could not find Sonos speaker. Set SONOS_IP env var.")
+        sys.exit(1)
+    return ip, name
 
 
 # ── SOAP commands (direct curl, bypasses broken Go CLI) ──
@@ -271,14 +466,6 @@ def parse_request(text):
     return None
 
 
-def require_ip():
-    ip = get_sonos_ip()
-    if not ip:
-        print("Could not find Sonos speaker. Set SONOS_IP env var.")
-        sys.exit(1)
-    return ip
-
-
 def main():
     if len(sys.argv) < 2:
         print("Usage: sonos-ytmusic.py 'play Dreams by Beck'")
@@ -287,25 +474,30 @@ def main():
     request = " ".join(sys.argv[1:])
     request_lower = request.lower().strip()
 
-    # ── Control commands ──
+    # ── Control commands (optional "on <room>") ──
+    target = None
+    m = re.match(r'(pause|stop|next|skip|volume\s+\d+)\s+on\s+(.+)$', request_lower)
+    if m:
+        request_lower, target = m.group(1), m.group(2)
+
     if request_lower in ("pause", "stop"):
-        ip = require_ip()
+        ip, name = require_speaker(target)
         ok, err = sonos_stop(ip)
-        print("Paused" if ok else f"Error: {err}")
+        print(f"Paused on {name}" if ok else f"Error: {err}")
         return
 
     if request_lower in ("next", "skip"):
-        ip = require_ip()
+        ip, name = require_speaker(target)
         ok, err = sonos_next(ip)
-        print("Next track" if ok else f"Error: {err}")
+        print(f"Next track on {name}" if ok else f"Error: {err}")
         return
 
     vol_match = re.match(r'volume\s+(\d+)', request_lower)
     if vol_match:
-        ip = require_ip()
+        ip, name = require_speaker(target, volume=True)
         level = vol_match.group(1)
         ok, err = sonos_volume(ip, level)
-        print(f"Volume set to {level}" if ok else f"Error: {err}")
+        print(f"Volume set to {level} on {name}" if ok else f"Error: {err}")
         return
 
     # ── Play request ──
@@ -315,7 +507,7 @@ def main():
         print("Try: 'play Dreams by Beck'")
         sys.exit(1)
 
-    ip = require_ip()
+    ip, name = require_speaker(parsed["speaker"])
 
     song = parsed["song"]
     artist = parsed["artist"]
@@ -352,7 +544,7 @@ def main():
     # Serve & play
     print("Serving audio...")
     url = serve_file(actual)
-    print(f"Playing on Sonos...")
+    print(f"Playing on {name}...")
     ok, err = sonos_play_uri(ip, url)
     if not ok:
         print(f"Playback failed: {err}")
