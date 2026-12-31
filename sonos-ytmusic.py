@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Sonos YouTube Music Controller — Lean Edition
-Searches YouTube via yt-dlp, downloads audio, streams to Sonos via SOAP.
+Sonos YouTube Music Controller — Agent-Agnostic Edition
+Searches YouTube via yt-dlp, downloads audio, streams to Sonos via UPnP/SOAP.
+Supports multi-room speaker discovery and detached background HTTP serving.
 """
 
 import sys
@@ -15,8 +16,8 @@ import tempfile
 import threading
 import time
 import urllib.request
-import xml.etree.ElementTree as ET
 from urllib.parse import urlparse
+import xml.etree.ElementTree as ET
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 
@@ -24,9 +25,11 @@ DEFAULT_SPEAKER = os.environ.get("SONOS_SPEAKER", "")
 SONOS_IP = os.environ.get("SONOS_IP", "")
 SERVE_PORT = int(os.environ.get("SONOS_SERVE_PORT", "8765"))
 CACHE_DIR = Path(tempfile.gettempdir()) / "sonos-ytmusic"
+PID_FILE = CACHE_DIR / "server.pid"
 
 
 def get_local_ip():
+    """Find local IP address reachable on the local subnet."""
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
@@ -184,6 +187,14 @@ def get_speaker_room_name(ip):
     return None
 
 
+def _get_sonos_ip():
+    return os.environ.get("SONOS_IP", "").strip()
+
+
+def _get_default_speaker():
+    return os.environ.get("SONOS_SPEAKER", "").strip()
+
+
 def match_speaker_by_name(speakers, name):
     """Match a speaker by exact case-insensitive name, then substring."""
     needle = name.strip().lower()
@@ -207,57 +218,50 @@ def resolve_speaker_ip(target_name=None, volume=False):
 
     An "on <room>" name wins over SONOS_IP, which wins over SONOS_SPEAKER.
     Transport commands go to the group coordinator, volume to the room itself.
+    Raises LookupError with the list of discovered speakers when a requested
+    speaker name or SONOS_SPEAKER does not match any found speaker.
     """
-    requested = (target_name or "").strip()
-    if not requested:
-        if SONOS_IP:
-            return SONOS_IP, f"Sonos ({SONOS_IP})"
-        requested = DEFAULT_SPEAKER.strip()
+    sonos_ip = _get_sonos_ip()
+    requested_name = (target_name or "").strip()
+    if not requested_name:
+        if sonos_ip:
+            return sonos_ip, f"Sonos ({sonos_ip})"
+        requested_name = _get_default_speaker()
 
-    speakers = discover_sonos_speakers()
-    if not speakers and SONOS_IP:
-        speakers = get_zone_group_speakers(SONOS_IP)
+    speakers = discover_sonos_speakers(timeout=2.0)
+    if not speakers and sonos_ip:
+        speakers = get_zone_group_speakers(sonos_ip)
+
     if not speakers:
         return None, None
 
-    if requested:
-        speaker = match_speaker_by_name(speakers, requested)
-        if not speaker:
+    if requested_name:
+        selected = match_speaker_by_name(speakers, requested_name)
+        if not selected:
             raise LookupError(
-                f"No Sonos speaker matching '{requested}'. "
+                f"No Sonos speaker matching '{requested_name}'. "
                 f"Found speakers: {format_speaker_list(speakers)}"
             )
     else:
-        rooms = [x for x in speakers if "sub" not in x["name"].lower()]
-        speaker = (rooms or speakers)[0]
+        # Prefer master playback rooms over bonded subwoofers/surrounds
+        playback_speakers = [s for s in speakers if "sub" not in s["name"].lower()]
+        selected = playback_speakers[0] if playback_speakers else speakers[0]
 
-    ip = speaker["ip"] if volume else speaker.get("coordinator_ip") or speaker["ip"]
-    return ip, speaker["name"]
-
-
-def require_speaker(target_name=None, volume=False):
-    try:
-        ip, name = resolve_speaker_ip(target_name, volume)
-    except LookupError as e:
-        print(e)
-        sys.exit(1)
-    if not ip:
-        print("Could not find Sonos speaker. Set SONOS_IP env var.")
-        sys.exit(1)
-    return ip, name
+    ip = selected["ip"] if volume else selected.get("coordinator_ip") or selected["ip"]
+    return ip, selected["name"]
 
 
-# ── SOAP commands (direct curl, bypasses broken Go CLI) ──
+# ── SOAP commands ──
 
-def soap_request(ip, action, body):
-    """Send a SOAP request to Sonos AVTransport."""
+def soap_request(ip, service, action, body):
+    """Send a SOAP request to Sonos UPnP service."""
     try:
         r = subprocess.run([
             "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
             "-X", "POST",
-            f"http://{ip}:1400/MediaRenderer/AVTransport/Control",
+            f"http://{ip}:1400/MediaRenderer/{service}/Control",
             "-H", "Content-Type: text/xml; charset=\"utf-8\"",
-            "-H", f'SOAPAction: "urn:schemas-upnp-org:service:AVTransport:1#{action}"',
+            "-H", f'SOAPAction: "urn:schemas-upnp-org:service:{service}:1#{action}"',
             "-d", body
         ], capture_output=True, text=True, timeout=10)
         code = r.stdout.strip()
@@ -279,10 +283,14 @@ def sonos_play_uri(ip, uri):
     </u:SetAVTransportURI>
   </s:Body>
 </s:Envelope>'''
-    ok, err = soap_request(ip, "SetAVTransportURI", body)
+    ok, err = soap_request(ip, "AVTransport", "SetAVTransportURI", body)
     if not ok:
         return False, f"SetAVTransportURI: {err}"
 
+    return sonos_play(ip)
+
+
+def sonos_play(ip):
     play_body = '''<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
   s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -293,10 +301,7 @@ def sonos_play_uri(ip, uri):
     </u:Play>
   </s:Body>
 </s:Envelope>'''
-    ok, err = soap_request(ip, "Play", play_body)
-    if not ok:
-        return False, f"Play: {err}"
-    return True, None
+    return soap_request(ip, "AVTransport", "Play", play_body)
 
 
 def sonos_stop(ip):
@@ -309,7 +314,20 @@ def sonos_stop(ip):
     </u:Stop>
   </s:Body>
 </s:Envelope>'''
-    return soap_request(ip, "Stop", body)
+    return soap_request(ip, "AVTransport", "Stop", body)
+
+
+def sonos_pause(ip):
+    body = '''<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+  s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+  <s:Body>
+    <u:Pause xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+      <InstanceID>0</InstanceID>
+    </u:Pause>
+  </s:Body>
+</s:Envelope>'''
+    return soap_request(ip, "AVTransport", "Pause", body)
 
 
 def sonos_volume(ip, level):
@@ -324,19 +342,7 @@ def sonos_volume(ip, level):
     </u:SetVolume>
   </s:Body>
 </s:Envelope>'''
-    try:
-        r = subprocess.run([
-            "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
-            "-X", "POST",
-            f"http://{ip}:1400/MediaRenderer/RenderingControl/Control",
-            "-H", "Content-Type: text/xml; charset=\"utf-8\"",
-            "-H", 'SOAPAction: "urn:schemas-upnp-org:service:RenderingControl:1#SetVolume"',
-            "-d", body
-        ], capture_output=True, text=True, timeout=10)
-        code = r.stdout.strip()
-        return code == "200", f"HTTP {code}"
-    except Exception as e:
-        return False, str(e)
+    return soap_request(ip, "RenderingControl", "SetVolume", body)
 
 
 def sonos_next(ip):
@@ -349,13 +355,53 @@ def sonos_next(ip):
     </u:Next>
   </s:Body>
 </s:Envelope>'''
-    return soap_request(ip, "Next", body)
+    return soap_request(ip, "AVTransport", "Next", body)
+
+
+def sonos_previous(ip):
+    body = '''<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+  s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+  <s:Body>
+    <u:Previous xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+      <InstanceID>0</InstanceID>
+    </u:Previous>
+  </s:Body>
+</s:Envelope>'''
+    return soap_request(ip, "AVTransport", "Previous", body)
+
+
+def sonos_status(ip):
+    """Fetch transport state (playing/paused/stopped) and track position."""
+    body = '''<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+  s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+  <s:Body>
+    <u:GetTransportInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+      <InstanceID>0</InstanceID>
+    </u:GetTransportInfo>
+  </s:Body>
+</s:Envelope>'''
+    try:
+        r = subprocess.run([
+            "curl", "-s",
+            "-X", "POST",
+            f"http://{ip}:1400/MediaRenderer/AVTransport/Control",
+            "-H", "Content-Type: text/xml; charset=\"utf-8\"",
+            "-H", 'SOAPAction: "urn:schemas-upnp-org:service:AVTransport:1#GetTransportInfo"',
+            "-d", body
+        ], capture_output=True, text=True, timeout=5)
+        m = re.search(r'<CurrentTransportState>([^<]+)</CurrentTransportState>', r.stdout)
+        state = m.group(1) if m else "UNKNOWN"
+        return True, state
+    except Exception as e:
+        return False, str(e)
 
 
 # ── Search & Download ──
 
 def search_youtube(query):
-    """Search YouTube directly via yt-dlp — single search, no YT Music detour."""
+    """Search YouTube directly via yt-dlp."""
     try:
         result = subprocess.run(
             ["yt-dlp", "--print", "%(title)s\t%(id)s\t%(uploader)s",
@@ -377,7 +423,7 @@ def search_youtube(query):
 
 
 def download_audio(video_id, output_path):
-    """Download audio — try native m4a first, transcode as fallback."""
+    """Download audio — highest quality audio."""
     url = f"https://www.youtube.com/watch?v={video_id}"
     result = subprocess.run(
         [
@@ -385,7 +431,7 @@ def download_audio(video_id, output_path):
             "-f", "bestaudio[ext=m4a]/bestaudio",
             "--extract-audio",
             "--audio-format", "m4a",
-            "--audio-quality", "0",  # highest quality
+            "--audio-quality", "0",
             "-o", str(output_path),
             "--no-playlist",
             "--quiet",
@@ -399,9 +445,11 @@ def download_audio(video_id, output_path):
 
 
 def clean_cache():
-    """Delete all previous audio files."""
+    """Delete old audio files in cache."""
     if CACHE_DIR.exists():
         for f in CACHE_DIR.iterdir():
+            if f.name == "server.pid":
+                continue
             try:
                 f.unlink()
             except Exception:
@@ -409,19 +457,31 @@ def clean_cache():
 
 
 def kill_existing_server():
+    """Kill running server via recorded PID or lsof port lookup."""
+    if PID_FILE.exists():
+        try:
+            pid = int(PID_FILE.read_text().strip())
+            os.kill(pid, signal.SIGTERM)
+            time.sleep(0.2)
+        except Exception:
+            pass
+        try:
+            PID_FILE.unlink()
+        except Exception:
+            pass
+
     try:
         result = subprocess.run(
             ["lsof", "-ti", f":{SERVE_PORT}"],
             capture_output=True, text=True,
         )
-        for pid in result.stdout.strip().split("\n"):
-            if pid:
+        for pid_str in result.stdout.strip().split("\n"):
+            if pid_str:
                 try:
-                    os.kill(int(pid), signal.SIGKILL)
-                except ProcessLookupError:
+                    os.kill(int(pid_str), signal.SIGKILL)
+                except Exception:
                     pass
-        import time
-        time.sleep(0.3)
+        time.sleep(0.2)
     except Exception:
         pass
 
@@ -429,6 +489,7 @@ def kill_existing_server():
 class QuietHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, directory=None, **kwargs):
         super().__init__(*args, directory=directory, **kwargs)
+
     def log_message(self, format, *args):
         pass
 
@@ -438,16 +499,48 @@ class ReusableHTTPServer(HTTPServer):
     allow_reuse_port = True
 
 
-def serve_file(file_path):
-    kill_existing_server()
-    local_ip = get_local_ip()
-    directory = str(file_path.parent)
-    filename = file_path.name
-    handler = lambda *args, **kwargs: QuietHandler(*args, directory=directory, **kwargs)
+def run_standalone_server(directory):
+    """Dedicated background HTTP server daemon."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    PID_FILE.write_text(str(os.getpid()))
+
+    handler = lambda *args, **kwargs: QuietHandler(*args, directory=str(directory), **kwargs)
     server = ReusableHTTPServer(("0.0.0.0", SERVE_PORT), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return f"http://{local_ip}:{SERVE_PORT}/{filename}"
+    try:
+        server.serve_forever()
+    except Exception:
+        pass
+    finally:
+        if PID_FILE.exists():
+            try:
+                PID_FILE.unlink()
+            except Exception:
+                pass
+
+
+def start_detached_server(file_path):
+    """Start background HTTP server process and verify it is listening."""
+    kill_existing_server()
+    directory = file_path.parent
+    local_ip = get_local_ip()
+
+    # Launch daemon in detached session so calling agent CLI returns immediately
+    subprocess.Popen(
+        [sys.executable, __file__, "--serve-daemon", str(directory)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True
+    )
+
+    # Wait up to 3 seconds for server socket to accept connections
+    for _ in range(30):
+        try:
+            with socket.create_connection(("127.0.0.1", SERVE_PORT), timeout=0.2):
+                break
+        except Exception:
+            time.sleep(0.1)
+
+    return f"http://{local_ip}:{SERVE_PORT}/{file_path.name}"
 
 
 def parse_request(text):
@@ -466,45 +559,115 @@ def parse_request(text):
     return None
 
 
+def parse_control_request(text):
+    """Parse playback control commands with optional 'on <speaker>' target."""
+    m = re.match(
+        r'^(pause|stop|resume|unpause|next|skip|prev|previous|status|info)(?:\s+on\s+(.+))?$',
+        text,
+        re.IGNORECASE,
+    )
+    if m:
+        return {"action": m.group(1).lower(), "speaker": m.group(2).strip() if m.group(2) else None}
+
+    m = re.match(r'^volume\s+(\d+)(?:\s+on\s+(.+))?$', text, re.IGNORECASE)
+    if m:
+        level = int(m.group(1))
+        return {
+            "action": "volume",
+            "level": max(0, min(100, level)),
+            "speaker": m.group(2).strip() if m.group(2) else None,
+        }
+    return None
+
+
+def require_speaker(target_name=None, volume=False):
+    try:
+        ip, name = resolve_speaker_ip(target_name, volume=volume)
+    except LookupError as e:
+        print(f"❌ {e}")
+        sys.exit(1)
+    if not ip:
+        print("❌ Could not find any Sonos speaker on local network.")
+        print("Ensure your machine is connected to the same Wi-Fi, or set SONOS_IP.")
+        sys.exit(1)
+    return ip, name
+
+
 def main():
     if len(sys.argv) < 2:
-        print("Usage: sonos-ytmusic.py 'play Dreams by Beck'")
+        print("Usage: sonos-ytmusic.py <command>")
+        print("Examples:")
+        print("  sonos-ytmusic.py 'play Dreams by Beck'")
+        print("  sonos-ytmusic.py 'play Dreams on Living Room'")
+        print("  sonos-ytmusic.py 'pause|stop|resume|next|previous|status|volume <0-100> [on <speaker>]'")
+        print("  sonos-ytmusic.py speakers")
         sys.exit(1)
 
-    request = " ".join(sys.argv[1:])
-    request_lower = request.lower().strip()
-
-    # ── Control commands (optional "on <room>") ──
-    target = None
-    m = re.match(r'(pause|stop|next|skip|volume\s+\d+)\s+on\s+(.+)$', request_lower)
-    if m:
-        request_lower, target = m.group(1), m.group(2)
-
-    if request_lower in ("pause", "stop"):
-        ip, name = require_speaker(target)
-        ok, err = sonos_stop(ip)
-        print(f"Paused on {name}" if ok else f"Error: {err}")
+    # Internal flag for background server daemon
+    if sys.argv[1] == "--serve-daemon":
+        dir_to_serve = Path(sys.argv[2]) if len(sys.argv) > 2 else CACHE_DIR
+        run_standalone_server(dir_to_serve)
         return
 
-    if request_lower in ("next", "skip"):
-        ip, name = require_speaker(target)
-        ok, err = sonos_next(ip)
-        print(f"Next track on {name}" if ok else f"Error: {err}")
+    request = " ".join(sys.argv[1:]).strip()
+    request_lower = request.lower()
+
+    # ── List discovered speakers ──
+    if request_lower in ("speakers", "discover", "list"):
+        print("Scanning for Sonos speakers on local network...")
+        speakers = discover_sonos_speakers()
+        default_speaker = _get_default_speaker().lower()
+        if not speakers:
+            print("No Sonos speakers detected.")
+        else:
+            matched_default = match_speaker_by_name(speakers, default_speaker) if default_speaker else None
+            for s in speakers:
+                default_mark = " (default)" if matched_default and s["ip"] == matched_default["ip"] else ""
+                print(f"• {s['name']} — {s['ip']}{default_mark}")
         return
 
-    vol_match = re.match(r'volume\s+(\d+)', request_lower)
-    if vol_match:
-        ip, name = require_speaker(target, volume=True)
-        level = vol_match.group(1)
-        ok, err = sonos_volume(ip, level)
-        print(f"Volume set to {level} on {name}" if ok else f"Error: {err}")
-        return
+    # ── Playback Controls ──
+    control = parse_control_request(request)
+    if control:
+        action = control["action"]
+        ip, name = require_speaker(control["speaker"], volume=(action == "volume"))
+
+        if action in ("pause", "stop"):
+            ok, err = sonos_pause(ip) if action == "pause" else sonos_stop(ip)
+            print(f"⏸️  {action.capitalize()}d playback on {name}" if ok else f"Error: {err}")
+            return
+
+        if action in ("resume", "unpause"):
+            ok, err = sonos_play(ip)
+            print(f"▶️  Resumed playback on {name}" if ok else f"Error: {err}")
+            return
+
+        if action in ("next", "skip"):
+            ok, err = sonos_next(ip)
+            print(f"⏭️  Skipped track on {name}" if ok else f"Error: {err}")
+            return
+
+        if action in ("prev", "previous"):
+            ok, err = sonos_previous(ip)
+            print(f"⏮️  Previous track on {name}" if ok else f"Error: {err}")
+            return
+
+        if action in ("status", "info"):
+            ok, state = sonos_status(ip)
+            print(f"🔊 Speaker: {name} ({ip}) | State: {state}" if ok else f"Error: {state}")
+            return
+
+        if action == "volume":
+            level = control["level"]
+            ok, err = sonos_volume(ip, level)
+            print(f"🔈 Volume set to {level}% on {name}" if ok else f"Error: {err}")
+            return
 
     # ── Play request ──
     parsed = parse_request(request)
     if not parsed:
         print(f"Could not parse: {request}")
-        print("Try: 'play Dreams by Beck'")
+        print("Try: 'play Dreams by Beck' or 'play Dreams on Living Room'")
         sys.exit(1)
 
     ip, name = require_speaker(parsed["speaker"])
@@ -514,51 +677,44 @@ def main():
     query = f"{song} {artist}" if artist else song
     label = f"{song} by {artist}" if artist else song
 
-    print(f"Searching: {label}...")
+    print(f"🔍 Searching YouTube: {label}...")
     track, err = search_youtube(query)
     if err:
-        print(f"Search failed: {err}")
+        print(f"❌ Search failed: {err}")
         sys.exit(1)
-    print(f"Found: {track['title']} by {track['artist']}")
+    print(f"🎵 Found: {track['title']} by {track['artist']}")
 
-    # Clean old files, download new
+    # Clean old audio cache
     clean_cache()
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     audio_file = CACHE_DIR / "now-playing.m4a"
 
-    print("Downloading...")
+    print("⬇️  Downloading audio...")
     err = download_audio(track["video_id"], audio_file)
     if err:
-        print(err)
+        print(f"❌ {err}")
         sys.exit(1)
 
-    # yt-dlp may append .m4a again
     actual = audio_file
     if not actual.exists():
         candidates = list(CACHE_DIR.glob("now-playing*"))
         actual = candidates[0] if candidates else None
         if not actual:
-            print("Download succeeded but file not found")
+            print("❌ Download succeeded but file not found.")
             sys.exit(1)
 
-    # Serve & play
-    print("Serving audio...")
-    url = serve_file(actual)
-    print(f"Playing on {name}...")
+    # Serve file via detached background HTTP daemon
+    print("🚀 Starting local audio stream...")
+    url = start_detached_server(actual)
+
+    print(f"📡 Sending stream to {name}...")
     ok, err = sonos_play_uri(ip, url)
     if not ok:
-        print(f"Playback failed: {err}")
+        print(f"❌ Playback failed on {name}: {err}")
         sys.exit(1)
 
-    print(f"Now playing: {track['title']} by {track['artist']}")
-
-    # Keep server alive
-    try:
-        import time
-        while True:
-            time.sleep(30)
-    except KeyboardInterrupt:
-        pass
+    print(f"✅ Now playing on {name}: {track['title']} by {track['artist']}")
+    # Returns cleanly to caller (no hanging process)
 
 
 if __name__ == "__main__":
